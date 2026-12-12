@@ -1,0 +1,154 @@
+name: Build Sets Android APK
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-android-apk:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v6
+        with:
+          node-version: '22'
+
+      - name: Setup Java 21 (Temurin)
+        uses: actions/setup-java@v5
+        with:
+          distribution: 'temurin'
+          java-version: '21'
+
+      - name: Prepare Web Bundle & Capacitor Config
+        run: |
+          mkdir -p www
+
+          # Auto-extract ZIP if user uploaded Sets_GitHub_Files.zip directly
+          if [ ! -f "index.html" ] && [ ! -f "indian_4card_set_royale.html" ]; then
+            ZIP_FILE=$(ls *.zip 2>/dev/null | head -n 1 || true)
+            if [ -n "$ZIP_FILE" ]; then
+              echo "Extracting $ZIP_FILE..."
+              unzip -o "$ZIP_FILE" -d .
+            fi
+          fi
+
+          if [ -f "index.html" ]; then
+            cp index.html www/index.html
+          elif [ -f "indian_4card_set_royale.html" ]; then
+            cp indian_4card_set_royale.html www/index.html
+          else
+            echo "ERROR: index.html not found in repository root."
+            ls -la
+            exit 1
+          fi
+
+          # Copy optional Higgsfield AI drop-in assets folder if present
+          if [ -d "assets" ]; then
+            cp -r assets www/assets
+          fi
+
+          # Auto-generate package.json if not committed
+          if [ ! -f "package.json" ]; then
+          cat << 'PKG' > package.json
+          {
+            "name": "sets-game",
+            "version": "1.0.0",
+            "private": true,
+            "description": "Sets — 3D Multiplayer Card Arena",
+            "dependencies": {
+              "@capacitor/android": "^7.0.0",
+              "@capacitor/cli": "^7.0.0",
+              "@capacitor/core": "^7.0.0"
+            }
+          }
+          PKG
+          fi
+
+          # Auto-generate capacitor.config.json if not committed
+          if [ ! -f "capacitor.config.json" ]; then
+          cat << 'CAP' > capacitor.config.json
+          {
+            "appId": "com.surajmgowda.sets",
+            "appName": "Sets",
+            "webDir": "www",
+            "android": {
+              "backgroundColor": "#140805",
+              "allowMixedContent": true
+            },
+            "server": {
+              "androidScheme": "https"
+            }
+          }
+          CAP
+          fi
+
+      - name: Install Capacitor & Generate Android Project
+        run: |
+          npm install
+          npx cap add android
+          npx cap sync android
+
+      - name: Configure Automatic Sensor Landscape & Permissions
+        run: |
+          python3 - << 'PY'
+          import re
+          manifest_path = "android/app/src/main/AndroidManifest.xml"
+          with open(manifest_path, "r", encoding="utf-8") as f:
+              xml = f.read()
+
+          if 'android:screenOrientation=' in xml:
+              xml = re.sub(r'android:screenOrientation="[^"]*"', 'android:screenOrientation="sensorLandscape"', xml)
+          else:
+              xml = xml.replace(
+                  'android:name=".MainActivity"',
+                  'android:name=".MainActivity"\n            android:screenOrientation="sensorLandscape"'
+              )
+
+          if 'android.permission.INTERNET' not in xml:
+              xml = xml.replace(
+                  '<application',
+                  '<uses-permission android:name="android.permission.INTERNET" />\n    <application',
+                  1
+              )
+
+          with open(manifest_path, "w", encoding="utf-8") as f:
+              f.write(xml)
+          print("Patched AndroidManifest.xml with sensorLandscape & INTERNET permission.")
+          PY
+
+      - name: Build Android APK (Debug)
+        working-directory: android
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleDebug
+
+      - name: Prepare Release APK
+        run: |
+          mkdir -p release_out
+          cp android/app/build/outputs/apk/debug/app-debug.apk release_out/Sets.apk
+
+      - name: Upload APK Artifact (Unzipped Direct Download)
+        uses: actions/upload-artifact@v7
+        with:
+          name: Sets-APK
+          path: release_out/Sets.apk
+          archive: false
+          retention-days: 30
+
+      - name: Publish APK to GitHub Releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="v1.0.${{ github.run_number }}"
+          gh release create "$TAG" release_out/Sets.apk \
+            --title "Sets $TAG" \
+            --notes "Automated Android APK build for **Sets** (Automatic Sensor Landscape + Online Multiplayer + Ranked ELO)." \
+            || gh release upload "$TAG" release_out/Sets.apk --clobber
